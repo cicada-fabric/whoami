@@ -7,14 +7,15 @@ from pathlib import Path
 
 from .model import (
     COLLECTIONS,
-    GITHUB,
     VERSION,
     check_keys,
     need,
+    platform_name,
     text,
     validate,
 )
 from .network import mask, similarity_keys
+from .platforms import BUILT_IN_PLATFORMS
 from .storage import (
     MAX_RECORDS_BYTES,
     json_bytes,
@@ -109,7 +110,9 @@ def export_records(data, path, *, ids=None, obscured=False, vault_path=None):
             for key, value in data["relations"].items()
             if value["from"] in objects and value["to"] in objects
         }
-        platform_ids = {value["platform"] for value in objects.values()} - {GITHUB}
+        platform_ids = {
+            value["platform"] for value in objects.values()
+        } - BUILT_IN_PLATFORMS.keys()
         type_ids = {value["type"] for value in relations.values()}
         snapshot = data | {
             "objects": objects,
@@ -189,8 +192,8 @@ def obscured_view(data):
                 "id": view_ids[key],
                 "type": OBJECT_TYPES[record["kind"]],
                 "fields": fields,
-                "platform": "GitHub"
-                if record["platform"] == GITHUB
+                "platform": platform_name(data, record["platform"])
+                if record["platform"] in BUILT_IN_PLATFORMS
                 else custom_platforms.get(record["platform"], ""),
                 "status": STATUSES[record["status"]],
             }

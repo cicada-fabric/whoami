@@ -14,9 +14,10 @@ from time import monotonic
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from .browser_policy import HOSTS
+from .browser_policy import Scope
 from .browser_proxy import BrowserProxy
-from .model import InvalidData, need, new_id, valid_github_name
+from .model import InvalidData, collection_fields, need, new_id, text, valid_github_name
+from .platforms import BUILT_IN_PLATFORMS, GITHUB
 
 SESSION_PREFIX = "collection-"
 
@@ -92,8 +93,9 @@ class CollectionTask(QObject):
         self.buffer = bytearray()
         self.deadline = 0.0
         self.readable = False
+        self.platform = GITHUB
 
-    def start(self, username, sign_in):
+    def start(self, target, sign_in, *, platform=GITHUB):
         need(not self.process, "已有采集任务正在运行")
         need(
             sys.platform.startswith("linux"),
@@ -102,17 +104,24 @@ class CollectionTask(QObject):
         need(
             find_spec("playwright") is not None, "尚未安装可选采集组件，当前可手工录入"
         )
-        need(valid_github_name(username), "请输入有效的 GitHub 用户名")
+        site = BUILT_IN_PLATFORMS.get(platform)
+        need(site is not None, "所选平台没有网页采集适配")
+        if platform == GITHUB:
+            need(valid_github_name(target), "请输入有效的 GitHub 用户名")
+        else:
+            need(text(target, 100) and target.strip(), "请输入要核对的账号标识")
+        scope = Scope(site, target, sign_in)
         try:
             cleanup_sessions(self.sessions)
         except OSError as exc:
             raise InvalidData("无法清理上次采集残留，当前可继续离线录入") from exc
         self.directory = self.sessions / (SESSION_PREFIX + new_id())
         self.message, self.stopping, self.readable = None, "", False
+        self.platform = platform
         self.buffer.clear()
         try:
             self.directory.mkdir(mode=0o700)
-            self.proxy = BrowserProxy(HOSTS)
+            self.proxy = BrowserProxy(scope.hosts)
             env = os.environ.copy()
             for key in ("DEBUG", "PWDEBUG", "CHROME_LOG_FILE", "SSLKEYLOGFILE"):
                 env.pop(key, None)
@@ -126,7 +135,8 @@ class CollectionTask(QObject):
             )
             os.set_blocking(self.process.stdout.fileno(), False)
             command = {
-                "username": username,
+                "platform": platform,
+                "target": target,
                 "sign_in": sign_in,
                 "proxy": self.proxy.configuration(),
             }
@@ -139,15 +149,22 @@ class CollectionTask(QObject):
         self.status.emit("正在启动临时浏览器")
         self.timer.start()
 
-    def read(self):
+    def send_command(self, command, message):
         if self.process and self.readable and not self.stopping:
             self.readable = False
             try:
-                self.process.stdin.write(b"read\n")
+                self.process.stdin.write((command + "\n").encode("ascii"))
                 self.process.stdin.flush()
-                self.status.emit("正在读取所选主页可见资料")
+                self.status.emit(message)
             except OSError:
                 self.cancel("浏览器已关闭，资料未取得。")
+
+    def read(self):
+        self.send_command("read", "正在读取当前页面的可见资料")
+
+    def pick(self, key):
+        if self.platform != GITHUB and key in collection_fields(self.platform):
+            self.send_command("pick:" + key, "正在读取你选中的网页字段")
 
     def cancel(self, message="已取消采集，现有资料已保留。"):
         if not self.process or self.stopping:
@@ -191,8 +208,12 @@ class CollectionTask(QObject):
                 break
             if message.get("stage") == "ready":
                 self.readable = True
-                self.status.emit("请在临时浏览器查看所选主页，准备好后读取。")
+                self.status.emit(
+                    message.get("message") or "请打开自己的资料页，准备好后读取。"
+                )
                 self.ready.emit()
+            elif message.get("stage") == "working":
+                self.status.emit(message.get("message") or "正在读取所选字段。")
             elif message.get("stage") in ("complete", "error"):
                 self.message = message
                 self._disable_network()

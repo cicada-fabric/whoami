@@ -6,9 +6,10 @@ import re
 from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
+from .platforms import BUILT_IN_PLATFORMS, GITHUB
+
 VERSION = 1
 SELF = "00000000000000000000000000000001"
-GITHUB = "00000000000000000000000000000002"
 MAX_HISTORY = 250
 MAX_TEXT = 4000
 UID = re.compile(r"[0-9a-f]{32}\Z")
@@ -329,8 +330,12 @@ def fields_for(data, kind, platform=""):
 
 
 def platforms(data):
-    return {GITHUB: "GitHub"} | {
-        key: value["name"] for key, value in data["platforms"].items()
+    names = {key: site.name for key, site in BUILT_IN_PLATFORMS.items()}
+    built_in_names = {name.casefold() for name in names.values()}
+    return names | {
+        key: value["name"]
+        + ("（自定义）" if value["name"].casefold() in built_in_names else "")
+        for key, value in data["platforms"].items()
     }
 
 
@@ -342,8 +347,8 @@ def relation_types(data):
 
 
 def platform_name(data, value):
-    if value == GITHUB:
-        return "GitHub"
+    if value in BUILT_IN_PLATFORMS:
+        return BUILT_IN_PLATFORMS[value].name
     return data["platforms"].get(value, {}).get("name", "")
 
 
@@ -451,7 +456,7 @@ def check_object(value, data=None):
         need(bool(platform), "账号须指定平台")
         if data is not None:
             need(
-                platform == GITHUB or platform in data["platforms"],
+                platform in BUILT_IN_PLATFORMS or platform in data["platforms"],
                 "账号引用的平台不存在",
             )
     else:
@@ -562,7 +567,9 @@ def check_plan(value, data=None):
         )
         if data is not None:
             need(
-                not platform or platform == GITHUB or platform in data["platforms"],
+                not platform
+                or platform in BUILT_IN_PLATFORMS
+                or platform in data["platforms"],
                 "目标引用的平台不存在",
             )
             if value["ref"]:
@@ -627,33 +634,72 @@ def check_plan(value, data=None):
             )
 
 
+def review_platform(value):
+    return value.get("platform", GITHUB)
+
+
 def check_review(value, data=None):
-    check_keys(value, {"object", "target", "observed", "fields", "location"})
+    keys = {"object", "target", "observed", "fields", "location"}
+    check_keys(
+        value,
+        keys | {"platform"}
+        if isinstance(value, dict) and "platform" in value
+        else keys,
+    )
+    platform = review_platform(value)
+    need(uid(platform) and platform in BUILT_IN_PLATFORMS, "采集平台不受支持")
+    site = BUILT_IN_PLATFORMS[platform]
     obj = value["object"]
     need(obj == "" or uid(obj), "核对对象引用无效")
     if data is not None and obj:
         record = data["objects"].get(obj)
         need(
             record is not None
-            and (record["kind"], record["platform"]) == ("account", GITHUB),
-            "核对对象需要 GitHub 账号",
+            and (record["kind"], record["platform"]) == ("account", platform),
+            "核对对象所属平台不一致",
         )
-    need(valid_github_name(value["target"]), "采集目标无效")
-    need(value["location"] == github_profile(value["target"]), "采集来源位置无效")
+    target = value["target"]
+    location = value["location"]
+    if platform == GITHUB:
+        need(valid_github_name(target), "采集目标无效")
+        need(location == github_profile(target), "采集来源位置无效")
+    else:
+        need(text(target, 100) and target.strip(), "采集目标无效")
+        need(
+            text(location, 500) and site.source(location) == location and location,
+            "采集来源位置无效",
+        )
     need(timestamp(value["observed"]), "采集观察时间无效")
     fields = value["fields"]
     need(
-        isinstance(fields, dict) and fields.keys() <= COLLECTED_FIELDS.keys(),
+        isinstance(fields, dict)
+        and fields.keys() <= collection_fields(platform).keys(),
         "采集包含未知字段",
     )
     for field in fields.values():
-        check_keys(field, {"value", "partial", "reason"})
+        required = {"value", "partial", "reason"}
+        attributed = isinstance(field, dict) and "location" in field
+        check_keys(
+            field, required | {"location", "observed"} if attributed else required
+        )
         need(text(field["value"], 500) and text(field["reason"], 200), "采集字段无效")
+        need(not CREDENTIAL_VALUE.search(field["value"]), "资料含有可识别的登录凭据")
         need(type(field["partial"]) is bool, "采集完整性标记无效")
         need(
             bool(field["value"]) != bool(field["reason"]),
             "采集字段需有观察值或缺失原因",
         )
+        if attributed:
+            source = field["location"]
+            need(
+                platform != GITHUB
+                and text(source, 500)
+                and site.source(source) == source
+                and timestamp(field["observed"])
+                and bool(field["value"])
+                and source,
+                "采集字段来源无效",
+            )
 
 
 VALIDATE = {
@@ -667,9 +713,29 @@ VALIDATE = {
 COLLECTED_FIELDS = {
     "username": "用户名",
     "nickname": "显示昵称",
+    "identifier": "账号标识",
     "url": "主页地址",
     "public_email": "公开联系邮箱",
+    "email": "账号页显示的邮箱",
+    "phone": "账号页显示的手机号",
 }
+CONTACT_FIELDS = {
+    "public_email": ("email", "contact"),
+    "email": ("email", "unknown"),
+    "phone": ("phone", "unknown"),
+}
+ACCOUNT_OBSERVATION_KEYS = ("username", "nickname", "identifier")
+
+
+def collection_fields(platform):
+    keys = (
+        ("username", "nickname", "url", "public_email")
+        if platform == GITHUB
+        else (*ACCOUNT_OBSERVATION_KEYS, "email", "phone")
+    )
+    return {key: COLLECTED_FIELDS[key] for key in keys}
+
+
 GITHUB_NAME = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9]|-(?=[a-zA-Z0-9])){0,38}\Z")
 
 
@@ -686,7 +752,7 @@ def validate(data, *, require_self=True, history=True, cancelled=None):
     need(
         type(data["version"]) is int and data["version"] == VERSION, "文件版本不受支持"
     )
-    seen = {GITHUB}
+    seen = set(BUILT_IN_PLATFORMS)
     for collection in COLLECTIONS:
         items = data[collection]
         need(

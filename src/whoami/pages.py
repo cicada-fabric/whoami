@@ -24,14 +24,17 @@ from .model import (
     RELATION_STATUSES,
     SOURCES,
     STATUSES,
+    collection_fields,
     describe_evidence,
     evidence_issues,
     fields_for,
     platform_name,
     platforms,
     relation_types,
+    review_platform,
 )
 from .network import SENSITIVE_KINDS, mask, object_label, plan_label
+from .platforms import BUILT_IN_PLATFORMS, GITHUB
 from .widgets import (
     button,
     card,
@@ -634,6 +637,7 @@ def dependency_html(data, network, key, masked, *, maximum=None):
 class CollectionPage(QWidget):
     launch = Signal()
     read = Signal()
+    pick = Signal(str)
     cancel = Signal()
     review = Signal(str)
     discard = Signal(str)
@@ -643,19 +647,34 @@ class CollectionPage(QWidget):
         title_row = QHBoxLayout()
         title_row.addWidget(label("资料采集", size=29, bold=True))
         title_row.addStretch()
-        self.start = button("指定 GitHub 账号", self.launch, primary=True)
+        self.start = button("选择平台与账号", self.launch, primary=True)
         title_row.addWidget(self.start)
         self.summary = label("未发起采集任务", size=16, bold=True, wrap=True)
-        self.read_action = button("读取主页并关闭浏览器", self.read)
+        self.read_action = button("读取资料并关闭浏览器", self.read)
         self.cancel_action = button("取消并清理", self.cancel)
-        scope = label(
-            "GitHub 个人主页 · 用户名、显示昵称、主页地址及公开联系邮箱。绑定邮箱、手机号、恢复方式和其他平台需要手工维护。",
+        self.scope = label(
+            "选择平台和本人账号后，用临时浏览器访问官方页面。",
             muted=True,
             wrap=True,
         )
         task_card, task_layout = card()
         task_layout.addWidget(self.summary)
-        task_layout.addWidget(scope)
+        task_layout.addWidget(self.scope)
+        self.picker = QWidget()
+        pick_row = QHBoxLayout(self.picker)
+        pick_row.setContentsMargins(0, 0, 0, 0)
+        self.pick_field = combo({})
+        self.pick_action = button(
+            "选取网页字段", lambda: self.pick.emit(chosen(self.pick_field))
+        )
+        pick_row.addWidget(self.pick_field)
+        pick_row.addWidget(self.pick_action)
+        pick_row.addWidget(
+            label("可在浏览器点选一个可见值，也可先选中文字。", muted=True, wrap=True)
+        )
+        pick_row.addStretch()
+        task_layout.addWidget(self.picker)
+        self.platform = ""
         task_actions = QHBoxLayout()
         task_actions.addWidget(self.read_action)
         task_actions.addWidget(self.cancel_action)
@@ -700,13 +719,31 @@ class CollectionPage(QWidget):
         self.start.setEnabled(not running)
         self.read_action.setEnabled(ready)
         self.cancel_action.setEnabled(running)
+        self.picker.setVisible(
+            bool(running and self.platform and self.platform != GITHUB)
+        )
+        self.pick_action.setEnabled(ready)
 
-    def set_data(self, data):
+    def configure(self, platform):
+        self.platform = platform
+        site = BUILT_IN_PLATFORMS[platform]
+        self.scope.setText(site.hint)
+        choices = collection_fields(platform) if platform != GITHUB else {}
+        reset_combo(self.pick_field, choices)
+
+    def set_data(self, data, masked=False):
         old = self.key()
         index = 0
         self.items.clear()
         for key, value in data["reviews"].items():
-            text = f"GitHub / {value['target']} · {len(value['fields'])} 个待核字段 · {value['observed']}"
+            platform = review_platform(value)
+            name = platform_name(data, platform)
+            target = (
+                mask(value["target"])
+                if masked and platform != GITHUB
+                else value["target"]
+            )
+            text = f"{name} / {target} · {len(value['fields'])} 个待核字段 · {value['observed']}"
             item = QListWidgetItem(text)
             item.setData(ROLE, key)
             self.items.addItem(item)
@@ -826,7 +863,11 @@ class DataPage(QWidget):
     def set_data(self, data, stats):
         self.stats.setText(stats)
         self.platform_list.clear()
-        self.platform_list.addItem("GitHub · 内置 · 个人主页可采集")
+        for site in BUILT_IN_PLATFORMS.values():
+            kind = "主页自动读取" if site.id == GITHUB else "网页登录与资料采集"
+            item = QListWidgetItem(f"{site.name} · 内置 · {kind}")
+            item.setToolTip("<qt>" + markup(site.entry + "\n" + site.hint) + "</qt>")
+            self.platform_list.addItem(item)
         for key, platform in data["platforms"].items():
             name = platform["name"]
             row = QListWidgetItem(

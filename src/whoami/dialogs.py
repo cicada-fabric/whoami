@@ -9,8 +9,10 @@ from PySide6.QtWidgets import (
 )
 
 from .model import (
+    ACCOUNT_OBSERVATION_KEYS,
     CERTAINTY,
     COLLECTED_FIELDS,
+    CONTACT_FIELDS,
     GITHUB,
     MAX_TEXT,
     OBJECT_TYPES,
@@ -25,6 +27,7 @@ from .model import (
     check_platform,
     check_relation,
     check_relation_type,
+    collection_fields,
     evidence,
     fields_for,
     manual_evidence,
@@ -35,10 +38,17 @@ from .model import (
     platforms,
     relation_record,
     relation_types,
+    review_platform,
     valid_github_name,
 )
 from .network import mask, object_label, plan_label
-from .operations import object_plan, relation_plan
+from .operations import (
+    current_contacts,
+    object_plan,
+    observed_account_key,
+    relation_plan,
+)
+from .platforms import BUILT_IN_PLATFORMS
 from .widgets import Editor, button, chosen, combo, label, line, select
 
 PLACEHOLDERS = {
@@ -206,7 +216,9 @@ class ObjectDialog(Editor):
         self.old = data["objects"].get(key)
         self.kind = combo(OBJECT_TYPES, self.old["kind"] if self.old else default_kind)
         self.platform = combo(
-            platforms(data), self.old["platform"] if self.old else GITHUB
+            platforms(data),
+            self.old["platform"] if self.old else GITHUB,
+            searchable=True,
         )
         self.status = combo(STATUSES, self.old["status"] if self.old else "active")
         self.form.addRow("对象类型", self.kind)
@@ -375,7 +387,9 @@ class ObjectPlanDialog(Editor):
                 self.ref.setItemText(0, "当前对象已移除")
         self.name = line(old["label"] if old else "", "可留空以使用对象名称", limit=400)
         self.kind = combo(OBJECT_TYPES, old["object_kind"] if old else "account")
-        self.platform = combo(platforms(data), old["platform"] if old else GITHUB)
+        self.platform = combo(
+            platforms(data), old["platform"] if old else GITHUB, searchable=True
+        )
         self.status = combo({"": "未指定"} | STATUSES, old["status"] if old else "")
         self.fields_widget = QWidget()
         self.fields_layout = QFormLayout(self.fields_widget)
@@ -568,154 +582,201 @@ class CollectionDialog(Editor):
     def __init__(self, parent, data, *, selected="", masked=False):
         super().__init__(
             parent,
-            "采集 GitHub 个人主页",
-            help_text="将打开全新临时浏览器。读取用户名、昵称、主页地址和公开联系邮箱，结果需本地核对。",
+            "采集平台账号资料",
+            help_text="在临时浏览器打开官方网页，由你完成登录并核对本人资料。",
             submit="打开临时浏览器",
         )
-        self.resize(630, 425)
-        self.data = data
-        accounts = {
-            key: object_label(data, key, masked)
-            for key, value in data["objects"].items()
-            if value["platform"] == GITHUB
+        self.resize(665, 515)
+        self.data, self.masked = data, masked
+        existing = data["objects"].get(selected)
+        initial = existing["platform"] if existing else ""
+        sites = {"": "请选择平台"} | {
+            key: value.name for key, value in BUILT_IN_PLATFORMS.items()
         }
-        self.account = combo(
-            {"": "核对时可建立新账号"} | accounts, selected, searchable=True
-        )
-        self.username = line(limit=39, placeholder="GitHub 用户名")
-        self.signin = combo(
-            {"public": "访问公开主页", "login": "由我在浏览器登录 GitHub"}
-        )
-        self.scope = QCheckBox("我有权管理这个账号或它属于本人")
+        self.platform = combo(sites, initial, searchable=True)
+        self.account = combo({"": "核对时可建立新账号"}, searchable=True)
+        self.target = line(limit=100, placeholder="所选账号的用户名、标识或用途")
+        self.signin = combo({"public": "访问公开主页", "login": "自行登录 GitHub"})
+        self.detail = label(muted=True, wrap=True)
+        self.scope = QCheckBox("我会查看本人或明确有权管理的账号资料")
+        self.form.addRow("采集平台", self.platform)
         self.form.addRow("本地账号", self.account)
-        self.form.addRow("指定 GitHub 用户名", self.username)
+        self.form.addRow("本次要核对的账号", self.target)
         self.form.addRow("访问方式", self.signin)
+        self.form.addRow(self.detail)
         self.form.addRow(self.scope)
-        self.form.addRow(
-            label(
-                "读取、取消或失败后，临时会话会清理。需要其他验证流程时可以取消并手工补充。",
-                muted=True,
-                wrap=True,
-            )
-        )
-        self.account.currentIndexChanged.connect(self.fill_name)
-        self.fill_name()
+        self.platform.currentIndexChanged.connect(lambda: self.refresh())
+        self.account.currentIndexChanged.connect(self.fill_target)
+        self.refresh(selected)
 
-    def fill_name(self):
+    def refresh(self, selected=""):
+        platform = chosen(self.platform)
+        site = BUILT_IN_PLATFORMS.get(platform)
+        self.account.blockSignals(True)
+        self.account.clear()
+        self.account.addItem("核对时可建立新账号", "")
+        if site:
+            for key, value in self.data["objects"].items():
+                if value["platform"] == platform:
+                    self.account.addItem(object_label(self.data, key, self.masked), key)
+        select(self.account, selected)
+        self.account.blockSignals(False)
+        self.form.setRowVisible(self.signin, platform == GITHUB)
+        self.fill_target()
+        if site:
+            fields = "、".join(collection_fields(platform).values())
+            self.detail.setText(f"{site.entry}\n{site.hint}\n可采集 {fields}。")
+        else:
+            self.detail.setText("选定平台后可查看官方入口及可读取字段。")
+
+    def fill_target(self):
         account = self.data["objects"].get(chosen(self.account))
-        self.username.setText(account["fields"].get("username", "") if account else "")
+        fields = account["fields"] if account else {}
+        order = (
+            ("username",)
+            if chosen(self.platform) == GITHUB
+            else ACCOUNT_OBSERVATION_KEYS
+        )
+        self.target.setText(next((fields[key] for key in order if fields.get(key)), ""))
 
     def values(self):
-        username = self.username.text().strip()
-        need(valid_github_name(username), "请输入有效的 GitHub 用户名")
-        need(self.scope.isChecked(), "请确认你有权管理所选账号")
-        return username, chosen(self.signin) == "login", chosen(self.account)
+        platform = chosen(self.platform)
+        target = self.target.text().strip()
+        need(platform in BUILT_IN_PLATFORMS, "请选择网页采集平台")
+        need(self.scope.isChecked(), "请确认收集范围是本人或有权管理的账号")
+        need(bool(target), "请填写本次要核对的账号标识")
+        if platform == GITHUB:
+            need(valid_github_name(target), "请输入有效的 GitHub 用户名")
+        return (
+            platform,
+            target,
+            platform != GITHUB or chosen(self.signin) == "login",
+            chosen(self.account),
+        )
 
 
 class ReviewDialog(Editor):
     def __init__(self, parent, data, review, *, masked=False):
+        platform = review_platform(review)
+        site = BUILT_IN_PLATFORMS[platform]
+        location = (
+            review["location"] if not masked or platform == GITHUB else site.entry
+        )
         super().__init__(
             parent,
-            "核对页面观察",
-            help_text=f"{review['location']}  ·  观察于 {review['observed']}",
+            f"核对 {site.name} 页面观察",
+            help_text=f"{location}  ·  观察于 {review['observed']}",
             submit="应用选择",
         )
         self.resize(700, 570)
         self.review = review
-        self.data = data
         account = data["objects"].get(review["object"])
-        self.reminder = label(
-            "接受的值记录为页面观察。公开联系邮箱的变化需要分别核对现有关系。",
-            muted=True,
-            wrap=True,
+        self.form.addRow(
+            label(
+                "接受的值记录为页面观察。邮箱或手机号的具体用途需要另外核对。",
+                muted=True,
+                wrap=True,
+            )
         )
-        self.form.addRow(self.reminder)
         self.independent = None
+        observed_identity = {
+            value["value"].casefold()
+            for key, value in review["fields"].items()
+            if key in ACCOUNT_OBSERVATION_KEYS and value["value"]
+        }
         duplicates = [
             object_label(data, key, masked)
             for key, item in data["objects"].items()
             if item["kind"] == "account"
-            and item["platform"] == GITHUB
-            and item["fields"].get("username", "").casefold()
-            == review["target"].casefold()
+            and item["platform"] == platform
+            and any(
+                item["fields"].get(field, "").casefold() in observed_identity
+                for field in ACCOUNT_OBSERVATION_KEYS
+            )
         ]
         if not account and duplicates:
             names = "、".join(duplicates[:8])
             self.form.addRow(
                 "相似账号",
-                label(
-                    f"{names}\n已有 {len(duplicates)} 个账号可能对应同一用户名。",
-                    wrap=True,
-                ),
+                label(f"{names}\n共有 {len(duplicates)} 条相似账号记录。", wrap=True),
             )
             self.independent = QCheckBox("我已核对，仍要建立独立记录")
             self.form.addRow(self.independent)
         self.choices = {}
-        self.email = None
+        self.contacts = {}
         for key, member in review["fields"].items():
-            if key == "public_email":
-                previous = [
-                    edge["to"]
-                    for edge in data["relations"].values()
-                    if (edge["from"], edge["type"], edge["status"])
-                    == (review["object"], "contact", "active")
-                ]
+            value = member["value"]
+            previous = (
+                current_contacts(data, review["object"], key)
+                if key in CONTACT_FIELDS
+                else []
+            )
+            if key in CONTACT_FIELDS:
                 original = "、".join(
-                    object_label(data, value, masked) for value in previous
+                    object_label(data, item, masked) for item in previous
                 )
-                new = mask(member["value"]) if masked else member["value"]
+                equal = any(
+                    data["objects"][item]["fields"].get("value") == value
+                    for item in previous
+                )
             else:
                 original = account["fields"].get(key, "") if account else ""
-                new = member["value"]
-            state = "未取得"
-            if new:
-                if not original:
-                    state = "新增"
-                elif key == "public_email":
-                    state = (
-                        "值相同"
-                        if any(
-                            data["objects"][value]["fields"].get("value")
-                            == member["value"]
-                            for value in previous
-                        )
-                        else "有新值，需核对"
-                    )
-                else:
-                    state = "值相同" if original == new else "值不同，可能冲突"
+                equal = original == value
+            obscure = masked and (key in CONTACT_FIELDS or key == "identifier")
+            new = mask(value) if obscure else value
+            if key == "identifier" and masked:
+                original = mask(original)
+            if not value:
+                state = "未取得"
+            elif not original:
+                state = "新增"
+            else:
+                state = "值相同" if equal else "值不同，需核对"
             origin = original or "未记录"
             observed = new or member["reason"]
             partial = " · 值不完整" if member["partial"] else ""
+            source = (
+                "\n" + member["location"]
+                if member.get("location") and not masked
+                else ""
+            )
             self.form.addRow(
                 COLLECTED_FIELDS[key],
-                label(f"{state}{partial}\n当前  {origin}\n观察  {observed}", wrap=True),
+                label(
+                    f"{state}{partial}\n当前  {origin}\n观察  {observed}{source}",
+                    wrap=True,
+                ),
             )
             choices = {"later": "暂缓", "keep": "保留当前资料"}
-            if member["value"]:
+            if value:
                 choices["accept"] = "接受页面观察"
-            self.choices[key] = combo(
-                choices, "keep" if not member["value"] else "later"
-            )
+            self.choices[key] = combo(choices, "keep" if not value else "later")
             self.form.addRow("", self.choices[key])
-            if key == "public_email" and member["value"]:
+            if key in CONTACT_FIELDS and value:
+                kind, _ = CONTACT_FIELDS[key]
                 matches = {
-                    id_: object_label(data, id_, masked)
-                    for id_, obj in data["objects"].items()
-                    if obj["kind"] == "email"
-                    and obj["fields"].get("value") == member["value"]
+                    item: object_label(data, item, masked)
+                    for item, obj in data["objects"].items()
+                    if obj["kind"] == kind and obj["fields"].get("value") == value
                 }
-                known = [id_ for id_ in previous if id_ in matches]
-                self.email = combo(
-                    {"": "建立独立邮箱对象"} | matches,
+                known = [item for item in previous if item in matches]
+                self.contacts[key] = combo(
+                    {"": "建立独立联络对象"} | matches,
                     known[0] if len(known) == 1 else "",
                     searchable=True,
                 )
-                self.form.addRow("接受时使用", self.email)
+                self.form.addRow("接受时使用", self.contacts[key])
 
     def values(self):
         decisions = {key: chosen(widget) for key, widget in self.choices.items()}
         if not self.review["object"] and "accept" in decisions.values():
-            need(decisions.get("username") == "accept", "新增账号时需接受用户名")
+            accepted = {
+                key for key, decision in decisions.items() if decision == "accept"
+            }
+            need(
+                observed_account_key(self.review, accepted),
+                "新增账号时需接受可识别的账号字段",
+            )
             if self.independent:
                 need(self.independent.isChecked(), "请确认相似账号是否需要分开记录")
-        return decisions, chosen(self.email) if self.email is not None else ""
+        return decisions, {key: chosen(widget) for key, widget in self.contacts.items()}

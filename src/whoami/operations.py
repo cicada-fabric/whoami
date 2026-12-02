@@ -1,6 +1,8 @@
 """Changes to current facts and goals. Callers commit the resulting snapshot as one operation."""
 
 from .model import (
+    ACCOUNT_OBSERVATION_KEYS,
+    CONTACT_FIELDS,
     GITHUB,
     SELF,
     evidence,
@@ -11,6 +13,7 @@ from .model import (
     now,
     object_record,
     relation_record,
+    review_platform,
     short_id,
     title,
     validate,
@@ -284,8 +287,8 @@ def merge_objects(data, keep, remove, fields):
 
 def page_observation(review, value, previous=None):
     common = {
-        "location": review["location"],
-        "observed": review["observed"],
+        "location": value.get("location", review["location"]),
+        "observed": value.get("observed", review["observed"]),
         "partial": value["partial"],
     }
     if previous and previous["confirmed"]:
@@ -293,7 +296,75 @@ def page_observation(review, value, previous=None):
     return evidence("observed", "page", **common)
 
 
-def review_changes(data, job_id, decisions, *, email_target=""):
+def observed_account_key(review, accepted):
+    candidates = (
+        ("username",) if review_platform(review) == GITHUB else ACCOUNT_OBSERVATION_KEYS
+    )
+    return next((key for key in candidates if key in accepted), "")
+
+
+def current_contacts(data, account_id, field):
+    if not account_id:
+        return []
+    kind, relation_type = CONTACT_FIELDS[field]
+    return list(
+        dict.fromkeys(
+            edge["to"]
+            for edge in data["relations"].values()
+            if edge["from"] == account_id
+            and edge["status"] == "active"
+            and data["objects"][edge["to"]]["kind"] == kind
+            and (relation_type == "unknown" or edge["type"] == relation_type)
+        )
+    )
+
+
+def observe_contact(data, review, account_id, field, member, selected):
+    kind, relation_type = CONTACT_FIELDS[field]
+    value = member["value"]
+    if selected:
+        record = data["objects"].get(selected)
+        need(
+            record and record["kind"] == kind and record["fields"]["value"] == value,
+            "请选择与观察值完全相同的联络记录",
+        )
+    else:
+        selected = new_id()
+        record = object_record(
+            kind, {"value": value}, provenance=page_observation(review, member)
+        )
+    provenance = page_observation(
+        review,
+        member,
+        record["field_evidence"].get("value", record["evidence"]),
+    )
+    data["objects"][selected] = record | {
+        "field_evidence": record["field_evidence"] | {"value": provenance},
+        "updated": now(),
+    }
+    existing = [
+        (key, edge)
+        for key, edge in data["relations"].items()
+        if (edge["from"], edge["to"], edge["status"])
+        == (account_id, selected, "active")
+    ]
+    for key, edge in existing:
+        if edge["type"] == relation_type:
+            data["relations"][key] = edge | {
+                "evidence": page_observation(review, member, edge["evidence"]),
+                "updated": now(),
+            }
+            return
+    if relation_type != "unknown" or not existing:
+        data["relations"][new_id()] = relation_record(
+            account_id,
+            selected,
+            relation_type,
+            provenance=page_observation(review, member),
+        )
+
+
+def review_changes(data, job_id, decisions, *, email_target="", contact_targets=None):
     """Apply explicitly chosen observations. Pending fields remain local for review later."""
     review = data["reviews"][job_id]
     need(set(decisions) <= review["fields"].keys(), "核对包含未知字段")
@@ -301,6 +372,7 @@ def review_changes(data, job_id, decisions, *, email_target=""):
         all(value in ("accept", "keep", "later") for value in decisions.values()),
         "核对选择无效",
     )
+    selections = {"public_email": email_target} | (contact_targets or {})
     result = changed_data(data, "objects", "relations", "reviews")
     account_id = review["object"]
     account = data["objects"].get(account_id)
@@ -314,18 +386,20 @@ def review_changes(data, job_id, decisions, *, email_target=""):
             accepted[key] = value
     if accepted:
         if account is None:
-            need(bool(accepted.get("username")), "新增账号时需接受已观察到的用户名")
+            anchor = observed_account_key(review, accepted)
+            need(bool(anchor), "新增账号时需接受可识别的账号字段")
             account_id = new_id()
             account = object_record(
                 "account",
                 {},
-                GITHUB,
-                provenance=page_observation(review, accepted["username"]),
+                review_platform(review),
+                provenance=page_observation(review, accepted[anchor]),
             )
         fields = account["fields"].copy()
         sources = account["field_evidence"].copy()
-        public_email = accepted.pop("public_email", None)
         for key, item in accepted.items():
+            if key in CONTACT_FIELDS:
+                continue
             previous = (
                 sources.get(key, account["evidence"])
                 if fields.get(key) == item["value"]
@@ -338,52 +412,10 @@ def review_changes(data, job_id, decisions, *, email_target=""):
             "field_evidence": sources,
             "updated": now(),
         }
-        if public_email:
-            value = public_email["value"]
-            if email_target:
-                current = data["objects"].get(email_target)
-                need(
-                    current
-                    and current["kind"] == "email"
-                    and current["fields"]["value"] == value,
-                    "请选择与观察值完全相同的邮箱",
-                )
-            else:
-                email_target = new_id()
-                current = object_record(
-                    "email",
-                    {"value": value},
-                    provenance=page_observation(review, public_email),
-                )
-            provenance = page_observation(
-                review,
-                public_email,
-                current["field_evidence"].get("value", current["evidence"]),
-            )
-            result["objects"][email_target] = current | {
-                "field_evidence": current["field_evidence"] | {"value": provenance},
-                "updated": now(),
-            }
-            for edge_id, edge in data["relations"].items():
-                if (edge["from"], edge["to"], edge["type"], edge["status"]) == (
-                    account_id,
-                    email_target,
-                    "contact",
-                    "active",
-                ):
-                    result["relations"][edge_id] = edge | {
-                        "evidence": page_observation(
-                            review, public_email, edge["evidence"]
-                        ),
-                        "updated": now(),
-                    }
-                    break
-            else:
-                result["relations"][new_id()] = relation_record(
-                    account_id,
-                    email_target,
-                    "contact",
-                    provenance=page_observation(review, public_email),
+        for key, item in accepted.items():
+            if key in CONTACT_FIELDS:
+                observe_contact(
+                    result, review, account_id, key, item, selections.get(key, "")
                 )
     if remaining:
         result["reviews"][job_id] = review | {"object": account_id, "fields": remaining}
@@ -392,17 +424,20 @@ def review_changes(data, job_id, decisions, *, email_target=""):
     return result
 
 
-def stage_review(data, *, target, fields, observed, account_id=""):
+def stage_review(
+    data, *, target, fields, observed, account_id="", platform=GITHUB, location=""
+):
     result = set_record(
         data,
         "reviews",
         new_id(),
         {
+            "platform": platform,
             "target": target,
             "fields": fields,
             "observed": observed,
             "object": account_id,
-            "location": github_profile(target),
+            "location": github_profile(target) if platform == GITHUB else location,
         },
     )
     validate(result, history=False)

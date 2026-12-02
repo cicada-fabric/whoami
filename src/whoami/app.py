@@ -40,15 +40,15 @@ from .graph_view import GraphPage
 from .model import (
     COLLECTION_LABELS,
     COLLECTIONS,
-    GITHUB,
     SELF,
     InvalidData,
     fields_for,
     need,
     new_id,
+    platform_name,
     short_id,
 )
-from .network import Network, count_records, object_label, plan_label
+from .network import Network, count_records, mask, object_label, plan_label
 from .operations import (
     change_relation,
     merge_objects,
@@ -68,6 +68,7 @@ from .pages import (
     relation_line,
     screen_field,
 )
+from .platforms import BUILT_IN_PLATFORMS, GITHUB
 from .storage import Vault, json_bytes
 from .transfer import export_records, preview_import
 from .widgets import (
@@ -370,7 +371,7 @@ class MainWindow(QMainWindow):
         self.masked = True
         self.locked = False
         self.network = None
-        self.target = "", ""
+        self.target = "", "", ""
         self.running = CollectionTask(sessions, self)
         self.setWindowTitle("Whoami · 个人数字身份网络")
         self.resize(1360, 830)
@@ -465,6 +466,7 @@ class MainWindow(QMainWindow):
             (self.plans.graph, self.open_graph),
             (self.collect.launch, self.start_collection),
             (self.collect.read, self.running.read),
+            (self.collect.pick, self.running.pick),
             (self.collect.cancel, lambda: self.running.cancel()),
             (self.collect.review, self.review_collection),
             (self.collect.discard, self.discard_review),
@@ -501,7 +503,7 @@ class MainWindow(QMainWindow):
         if page in (self.identity, self.graph, self.plans):
             page.set_data(self.data, self.network, self.masked)
         elif page is self.collect:
-            self.collect.set_data(self.data)
+            self.collect.set_data(self.data, self.masked)
         else:
             self.data_page.set_data(self.data, self.stats())
 
@@ -732,11 +734,15 @@ class MainWindow(QMainWindow):
         self.open_page("资料采集")
         if self.running.process:
             return
-        if selected and self.data["objects"][selected]["platform"] != GITHUB:
+        selected_record = self.data["objects"].get(selected)
+        if selected_record and selected_record["kind"] != "account":
+            notice(self, "请选择账号", "网页采集从平台账号开始。")
+            return
+        if selected_record and selected_record["platform"] not in BUILT_IN_PLATFORMS:
             notice(
                 self,
                 "手工维护平台",
-                "个人主页采集当前覆盖 GitHub。所选对象可在身份清单手工维护。",
+                "这个对象对应的自定义平台可在身份清单手工维护。",
             )
             return
         chosen_task = CollectionDialog(
@@ -744,25 +750,32 @@ class MainWindow(QMainWindow):
         ).ask()
         if not chosen_task:
             return
-        username, sign_in, ref = chosen_task
-        self.target = username, ref
-        self.collect.summary.setText(f"GitHub / {username} · 正在启动临时浏览器")
+        platform, target, sign_in, ref = chosen_task
+        self.target = platform, target, ref
+        self.collect.configure(platform)
+        self.collect.summary.setText(f"{self.collection_label()} · 正在启动临时浏览器")
         try:
-            self.running.start(username, sign_in)
+            self.running.start(target, sign_in, platform=platform)
         except InvalidData as exc:
             self.collection_failed(str(exc))
 
+    def collection_label(self):
+        platform, target, _ = self.target
+        name = platform_name(self.data, platform)
+        value = mask(target) if self.masked and platform != GITHUB else target
+        return f"{name} / {value}"
+
     def collection_status(self, status):
-        self.collect.summary.setText(f"GitHub / {self.target[0]} · {status}")
+        self.collect.summary.setText(f"{self.collection_label()} · {status}")
         self.collect.set_activity(True)
-        self.local.setText("●  正在采集 GitHub")
+        self.local.setText("●  正在采集 " + platform_name(self.data, self.target[0]))
         self.statusBar().showMessage(status)
 
     def collection_ready(self):
         self.collect.set_activity(True, ready=True)
 
     def collection_finished(self, message):
-        username, ref = self.target
+        platform, target, ref = self.target
         self.collect.set_activity(False)
         self.local.setText("●  本地资料已解锁")
         if ref not in self.data["objects"]:
@@ -770,19 +783,21 @@ class MainWindow(QMainWindow):
         try:
             data = stage_review(
                 self.data,
-                target=username,
+                target=target,
                 fields=message["fields"],
                 observed=message["observed"],
                 account_id=ref,
+                platform=platform,
+                location=message.get("location", ""),
             )
         except InvalidData:
             self.collection_failed("观察文件未通过校验。现有资料可继续使用。")
             return
         if self.commit(data, "保存待核对观察", undoable=False, retain_changes=False):
             self.collect.summary.setText(
-                f"GitHub / {username} · 浏览器已清理，结果等待核对"
+                f"{self.collection_label()} · 浏览器已清理，结果等待核对"
             )
-            self.collect.set_data(self.data)
+            self.collect.set_data(self.data, self.masked)
         else:
             self.collect.summary.setText("浏览器已清理，本次观察未能保存。")
 
@@ -796,9 +811,11 @@ class MainWindow(QMainWindow):
         review = self.data["reviews"][key]
         value = ReviewDialog(self, self.data, review, masked=self.masked).ask()
         if value:
-            decisions, email = value
+            decisions, contacts = value
             try:
-                data = review_changes(self.data, key, decisions, email_target=email)
+                data = review_changes(
+                    self.data, key, decisions, contact_targets=contacts
+                )
             except InvalidData as exc:
                 notice(self, "核对未写入", str(exc))
                 return

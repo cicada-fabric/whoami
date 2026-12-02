@@ -9,10 +9,12 @@ from PySide6.QtWidgets import QApplication
 from test_workspace import ACCOUNT, EDGE_GOAL, EMAIL, TARGET, synthetic
 
 from whoami.app import MainWindow
-from whoami.dialogs import ObjectDialog
+from whoami.dialogs import CollectionDialog, ObjectDialog, ReviewDialog
+from whoami.model import blank_data, now
 from whoami.operations import object_plan, relation_plan
+from whoami.platforms import BY_KEY
 from whoami.storage import Vault
-from whoami.widgets import apply_theme
+from whoami.widgets import apply_theme, select
 
 
 class DesktopSmokeTest(unittest.TestCase):
@@ -68,6 +70,52 @@ class DesktopSmokeTest(unittest.TestCase):
                 for page in ("目标规划", "资料采集", "数据管理"):
                     window.open_page(page)
                     self.app.processEvents()
+            finally:
+                window.close()
+                self.app.processEvents()
+
+    def test_collection_picker_and_multi_platform_review(self):
+        site = BY_KEY["wechat"]
+        root = blank_data()
+        editor = CollectionDialog(None, root)
+        select(editor.platform, site.id)
+        editor.target.setText("虚构账号")
+        editor.scope.setChecked(True)
+        self.assertEqual(editor.values(), (site.id, "虚构账号", True, ""))
+        self.assertIn("微信", editor.detail.text())
+
+        with TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            vault = Vault.create(
+                folder / "data.whoami", "fictional collection password"
+            )
+            window = MainWindow(vault, folder / "sessions")
+            try:
+                window.open_page("资料采集")
+                window.target = site.id, "虚构账号", ""
+                window.collect.configure(site.id)
+                window.collection_ready()
+                self.assertTrue(window.collect.pick_action.isEnabled())
+                source = "https://wx.qq.com/"
+                window.collection_finished(
+                    {
+                        "location": source,
+                        "observed": now(),
+                        "fields": {
+                            "identifier": {
+                                "value": "fixture",
+                                "partial": False,
+                                "reason": "",
+                            }
+                        },
+                    }
+                )
+                pending = next(iter(window.data["reviews"].values()))
+                self.assertEqual(pending["platform"], site.id)
+                self.assertIn("微信", window.collect.items.item(0).text())
+                review = ReviewDialog(window, window.data, pending, masked=True)
+                select(review.choices["identifier"], "accept")
+                self.assertEqual(review.values(), ({"identifier": "accept"}, {}))
             finally:
                 window.close()
                 self.app.processEvents()
